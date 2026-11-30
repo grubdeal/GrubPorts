@@ -9,7 +9,7 @@ import unittest
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import grubports as gp  # noqa: E402
+import grubports as gp
 
 
 async def serve(handler, ssl_ctx=None):
@@ -44,7 +44,8 @@ async def http_handler(r, w):
 
 def make_args(ports, **kw):
     ns = dict(target="127.0.0.1", port_list=ports, ipv6=False, max_ips=4, timeout=1.0, concurrency=100,
-              no_detect=False, web_checks=False, no_rdns=True)
+              no_detect=False, web_checks=False, no_rdns=True, discover=False, discover_depth=2,
+              discover_max_pages=100, discover_concurrency=8, wordlist=None, no_wordlist=False)
     ns.update(kw)
     return SimpleNamespace(**ns)
 
@@ -102,7 +103,6 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
         ssh, p_ssh = await serve(ssh_handler)
         redis, p_redis = await serve(redis_handler)
         web, p_web = await serve(http_handler)
-        # bind and release a port to get one that is guaranteed to be closed
         tmp, p_closed = await serve(ssh_handler)
         tmp.close()
         await tmp.wait_closed()
@@ -161,6 +161,166 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Certificate expires soon", titles)
 
 
+def html_page(title, body=""):
+    return f"<html><head><title>{title}</title></head><body>{body}</body></html>".encode()
+
+
+SITE_HOME = html_page("Home", """
+<a href="/about">About</a> <a href="https://elsewhere.example/x">ext</a>
+<div hidden><a href="/hidden-attr-page">x</a></div>
+<p style="visibility: hidden"><a href="/staging-login">staff</a></p>
+<!-- TODO remove /old-admin/ soon -->
+<script src="/static/app.js"></script>
+<script>var u = "/inline/endpoint";</script>
+""")
+
+SITE_ROUTES = {
+    "/": (200, "text/html", SITE_HOME),
+    "/about": (200, "text/html", html_page("About", '<a href="/team">team</a>')),
+    "/team": (200, "text/html", html_page("Team")),
+    "/hidden-attr-page": (200, "text/html", html_page("Hidden attr")),
+    "/staging-login": (200, "text/html", html_page("Staging")),
+    "/old-admin/": (200, "text/html", html_page("Old Admin")),
+    "/inline/endpoint": (200, "application/json", b"{}"),
+    "/static/app.js": (200, "application/javascript", b'fetch("/api/internal/users")'),
+    "/api/internal/users": (401, "application/json", b'{"error":"auth"}'),
+    "/robots.txt": (200, "text/plain", b"User-agent: *\nDisallow: /private/\nDisallow: /backup.zip\n"),
+    "/private/": (403, "text/html", html_page("Forbidden")),
+    "/backup.zip": (200, "application/zip", b"PK\x03\x04" + b"\x00" * 100),
+    "/admin": (200, "text/html", html_page("Admin Login")),
+    "/.git/config": (200, "text/plain", b"[core]\n"),
+    "/backup.sql": (200, "application/sql", b"-- mysqldump\nCREATE TABLE users (id int);\n"),
+    "/db.sql": (200, "text/html", html_page("Oops", "<p>this is not a dump</p>")),
+}
+
+
+def site_handler(routes, default=None):
+    async def handler(r, w):
+        head = await r.readuntil(b"\r\n\r\n")
+        path = head.split(b" ", 2)[1].decode().split("?")[0]
+        status, ctype, body = routes.get(path) or (default(path) if default else None) or (404, "text/html", html_page("Not Found"))
+        reason = {200: "OK", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found"}[status]
+        w.write(f"HTTP/1.0 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        await w.drain()
+        w.close()
+    return handler
+
+
+class DiscoveryUnitTests(unittest.TestCase):
+    def test_parse_robots(self):
+        text = "User-agent: *\nDisallow: /private/ # secret\nAllow: /\nDisallow: /tmp*\nSitemap: http://x/s.xml\n"
+        self.assertEqual(gp.parse_robots(text), (["/private/", "/tmp"], ["http://x/s.xml"]))
+
+    def test_link_parser_hidden_and_comments(self):
+        parser = gp.LinkParser()
+        parser.feed(SITE_HOME.decode())
+        links = dict(parser.links)
+        self.assertEqual(links["/about"], "link")
+        self.assertEqual(links["/hidden-attr-page"], "hidden-element")
+        self.assertEqual(links["/staging-login"], "hidden-element")
+        self.assertEqual(links["/static/app.js"], "script")
+        self.assertIn("/old-admin/", parser.comments[0])
+        self.assertIn("/inline/endpoint", parser.scripts[0])
+
+    def test_clean_path(self):
+        self.assertEqual(gp.clean_path("/admin/login?next=/x#top"), "/admin/login")
+        self.assertIsNone(gp.clean_path("/static/logo.png"))
+        self.assertIsNone(gp.clean_path("/g"))
+        self.assertIsNone(gp.clean_path("relative/path"))
+        self.assertIsNone(gp.clean_path("/a/../etc/passwd"))
+
+    def test_classify_path(self):
+        self.assertEqual(gp.classify_path("/backup.zip"), "backup")
+        self.assertEqual(gp.classify_path("/.git/config"), "vcs")
+        self.assertEqual(gp.classify_path("/staging-login"), "admin")
+        self.assertEqual(gp.classify_path("/team"), None)
+
+    def test_resolve_same_origin_only(self):
+        d = gp.SiteDiscovery("127.0.0.1", 8080, "example.com", False, None)
+        self.assertEqual(d._resolve("/a/b", "/"), "/a/b")
+        self.assertEqual(d._resolve("page", "/dir/"), "/dir/page")
+        self.assertEqual(d._resolve("http://example.com:8080/x/y", "/"), "/x/y")
+        self.assertIsNone(d._resolve("http://other.com:8080/x/y", "/"))
+        self.assertIsNone(d._resolve("http://example.com:9090/x/y", "/"))
+        self.assertIsNone(d._resolve("mailto:a@b.com", "/"))
+
+    def test_hidden_diff(self):
+        old = {"ports": [], "findings": [], "discovery": [{"port": 80, "pages": [{"path": "/a", "hidden": True}]}]}
+        new = {"ports": [], "findings": [], "discovery": [{"port": 80, "pages": [
+            {"path": "/a", "hidden": True}, {"path": "/b", "hidden": True}, {"path": "/c", "hidden": False}]}]}
+        d = gp.diff_scans(old, new)
+        self.assertEqual(d["new_hidden"], [(80, "/b")])
+        self.assertTrue(gp.diff_has_changes(d))
+
+
+class DiscoveryScanTests(unittest.IsolatedAsyncioTestCase):
+    async def test_finds_hidden_pages_by_every_source(self):
+        srv, port = await serve(site_handler(SITE_ROUTES))
+        try:
+            scan = await gp.scan_target(make_args([port], discover=True))
+        finally:
+            srv.close()
+        site = scan["discovery"][0]
+        hidden = {p["path"]: set(p["sources"]) for p in site["pages"] if p["hidden"]}
+        self.assertEqual(hidden, {
+            "/hidden-attr-page": {"hidden-element"},
+            "/staging-login": {"hidden-element"},
+            "/old-admin/": {"comment"},
+            "/inline/endpoint": {"js"},
+            "/api/internal/users": {"js"},
+            "/private/": {"robots"},
+            "/backup.zip": {"robots"},
+            "/admin": {"wordlist"},
+            "/.git/config": {"wordlist"},
+            "/backup.sql": {"wordlist"},
+        })
+        self.assertNotIn("/db.sql", {p["path"] for p in site["pages"]})
+        linked = {p["path"] for p in site["pages"] if not p["hidden"]}
+        self.assertEqual(linked, {"/about", "/team"})
+        statuses = {p["path"]: p["status"] for p in site["pages"]}
+        self.assertEqual((statuses["/private/"], statuses["/api/internal/users"]), (403, 401))
+        titles = {f["title"] for f in scan["findings"]}
+        self.assertIn("Hidden path exposed: /backup.zip", titles)
+        self.assertIn("Hidden path exposed: /.git/config", titles)
+        self.assertNotIn("Hidden path exposed: /private/", titles)
+        self.assertIn("Hidden pages", gp.render_html(scan).replace("Hidden pages -", "Hidden pages"))
+
+    async def test_no_wordlist_only_follows_links(self):
+        srv, port = await serve(site_handler(SITE_ROUTES))
+        try:
+            scan = await gp.scan_target(make_args([port], discover=True, no_wordlist=True))
+        finally:
+            srv.close()
+        paths = {p["path"] for p in scan["discovery"][0]["pages"] if p["hidden"]}
+        self.assertNotIn("/admin", paths)
+        self.assertNotIn("/.git/config", paths)
+        self.assertIn("/old-admin/", paths)
+
+    async def test_catch_all_spa_gives_no_false_positives(self):
+        def echo(path):
+            return 200, "text/html", html_page("App", f"<div id=root>route {path}</div>")
+
+        srv, port = await serve(site_handler({}, default=echo))
+        try:
+            scan = await gp.scan_target(make_args([port], discover=True))
+        finally:
+            srv.close()
+        hidden = [p["path"] for p in scan["discovery"][0]["pages"] if p["hidden"]]
+        self.assertEqual(hidden, [])
+
+    async def test_validator_rejects_html_pretending_to_be_git(self):
+        def catch_all(path):
+            return 200, "text/html", html_page("Welcome " + path.strip("/")[:3], "<p>different</p>" * (hash(path) % 50 + 1))
+
+        srv, port = await serve(site_handler({}, default=catch_all))
+        try:
+            scan = await gp.scan_target(make_args([port], discover=True))
+        finally:
+            srv.close()
+        paths = {p["path"] for p in scan["discovery"][0]["pages"]}
+        self.assertNotIn("/.git/config", paths)
+
+
 class AdaptiveScannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_recovers_slow_ports_and_timeout_adapts(self):
         slow = {5001, 5002}
@@ -168,7 +328,7 @@ class AdaptiveScannerTests(unittest.IsolatedAsyncioTestCase):
 
         async def fake_probe(ip, port, timeout):
             calls.append((port, timeout))
-            if port in slow:  # answers in 0.6 s - slower than the shortened timeout
+            if port in slow:
                 if timeout < 0.6:
                     await asyncio.sleep(timeout)
                     return "filtered", None, None
@@ -180,7 +340,7 @@ class AdaptiveScannerTests(unittest.IsolatedAsyncioTestCase):
         ports = list(range(4000, 4100)) + sorted(slow)
         real, real_shuffle = gp.tcp_probe, gp.random.shuffle
         gp.tcp_probe = fake_probe
-        gp.random.shuffle = lambda x: None  # deterministic order: slow ports go last
+        gp.random.shuffle = lambda x: None
         try:
             sc = gp.PortScanner("127.0.0.1", ports, max_timeout=1.0, max_conc=1)
             states = await sc.run()
@@ -188,8 +348,8 @@ class AdaptiveScannerTests(unittest.IsolatedAsyncioTestCase):
             gp.tcp_probe, gp.random.shuffle = real, real_shuffle
         self.assertEqual({p for p, s in states.items() if s == "open"}, slow)
         self.assertEqual(sc.retried, 2)
-        self.assertLess(sc.timeout(), 1.0)  # the timeout adapted to the RTT
-        self.assertTrue(any(t == 1.0 for p, t in calls if p in slow))  # rechecked with the full timeout
+        self.assertLess(sc.timeout(), 1.0)
+        self.assertTrue(any(t == 1.0 for p, t in calls if p in slow))
 
     async def test_fully_filtered_host_skips_retry(self):
         async def drop(ip, port, timeout):

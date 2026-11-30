@@ -1,26 +1,10 @@
 #!/usr/bin/env python3
-"""GrubPorts - an async port scanner for websites with exposure analysis.
-
-No root and no third-party packages needed (standard library only, Python 3.9+).
-
-Unlike a bare port scanner, GrubPorts:
-  * tunes its own timeout to the target's RTT and its speed to OS limits;
-  * identifies services from real responses (banner, HTTP, TLS), not port numbers;
-  * inspects TLS certificates (expiry, self-signed, legacy TLS 1.0/1.1);
-  * flags dangerous exposed services (Redis/Docker/Elasticsearch without auth, ...);
-  * notices when a site sits behind a CDN/WAF and warns that ports belong to the CDN;
-  * profiles the firewall (DROP vs REJECT);
-  * computes an A-F exposure grade;
-  * compares scans (--diff) and watches for changes (--watch);
-  * writes JSON and self-contained HTML reports.
-
-Only scan systems you own or have explicit permission to test.
-"""
 from __future__ import annotations
 
 import argparse
 import asyncio
 import errno
+import hashlib
 import html
 import json
 import os
@@ -34,13 +18,11 @@ import time
 import warnings
 from collections import deque
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from html.parser import HTMLParser
+from urllib.parse import quote, urljoin, urlparse
 
 VERSION = "1.0.0"
 
-# --------------------------------------------------------------------------- #
-#  Reference data
-# --------------------------------------------------------------------------- #
 
 SERVICES = {
     20: "ftp-data", 21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 69: "tftp",
@@ -79,10 +61,8 @@ PRESETS = {
     "all": list(range(1, 65536)),
 }
 
-# Ports where TLS is expected (we try TLS first, then plain TCP).
 TLS_PORTS = {443, 465, 636, 853, 993, 995, 2083, 2087, 2096, 2376, 4443, 6443, 7443, 8443, 9443}
 
-# Active probes for services that stay silent until spoken to.
 PG_SSLREQUEST = b"\x00\x00\x00\x08\x04\xd2\x16\x2f"
 SPECIAL_PROBES = {
     6379: b"PING\r\n",
@@ -90,7 +70,6 @@ SPECIAL_PROBES = {
     5432: PG_SSLREQUEST,
 }
 
-# port -> (severity, title, explanation, remediation)
 RISKY = {
     21: ("medium", "FTP is exposed", "FTP sends logins and passwords in clear text.",
          "Switch to SFTP/FTPS or block the port in the firewall."),
@@ -145,7 +124,6 @@ RISKY = {
             "Bind to 127.0.0.1 and enable authentication."),
 }
 
-# (regex over HTTP body) -> (service, escalated severity, text)
 HTTP_FINGERPRINTS = [
     (re.compile(r'"ApiVersion"\s*:\s*"[\d.]+"'), "docker", "critical",
      "The Docker API answers without authentication - this is remote code execution on the host."),
@@ -171,7 +149,6 @@ CDN_SIGNS = [
     ("Netlify", lambda h: h.get("server", "").lower() == "netlify"),
 ]
 
-# Optional web path checks (--web-checks): path, test, severity, description.
 WEB_CHECKS = [
     ("/.git/HEAD", lambda s, b: s == 200 and b.lstrip().startswith(b"ref:"), "high",
      "The .git directory is exposed - the site's source code can be downloaded."),
@@ -189,9 +166,6 @@ SEV_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 SEV_WEIGHT = {"info": 0, "low": 3, "medium": 8, "high": 18, "critical": 35}
 SEV_LABEL = {"info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "CRITICAL"}
 
-# --------------------------------------------------------------------------- #
-#  Output
-# --------------------------------------------------------------------------- #
 
 USE_COLOR = False
 
@@ -211,10 +185,6 @@ def eprint(*a, **kw):
     print(*a, file=sys.stderr, **kw)
 
 
-# --------------------------------------------------------------------------- #
-#  Targets and ports
-# --------------------------------------------------------------------------- #
-
 def parse_ports(spec: str) -> list[int]:
     ports: set[int] = set()
     for part in spec.split(","):
@@ -232,7 +202,6 @@ def parse_ports(spec: str) -> list[int]:
 
 
 def normalize_target(target: str) -> tuple[str, int | None]:
-    """URL / domain / IP -> (host, port from the URL or None)."""
     t = target.strip()
     if "://" not in t:
         t = "//" + t
@@ -276,7 +245,6 @@ async def reverse_dns(ip: str) -> str:
 
 
 def fd_budget() -> int:
-    """How many sockets we can hold open at once; tries to raise the OS limit."""
     try:
         import resource
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -289,15 +257,10 @@ def fd_budget() -> int:
         return 900
 
 
-# --------------------------------------------------------------------------- #
-#  Low-level network I/O
-# --------------------------------------------------------------------------- #
-
 LOCAL_RESOURCE_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
 
 
 async def tcp_probe(ip: str, port: int, timeout: float):
-    """-> (state, rtt, err); state: open | closed | filtered | error (we ran out of resources)."""
     t0 = time.perf_counter()
     try:
         _, w = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
@@ -355,8 +318,8 @@ async def read_response(r, timeout: float, limit: int = 16384) -> bytes:
     return buf
 
 
-def http_request(host: str, path: str = "/") -> bytes:
-    return (f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: GrubPorts/{VERSION}\r\n"
+def http_request(host: str, path: str = "/", version: str = "1.1") -> bytes:
+    return (f"GET {path} HTTP/{version}\r\nHost: {host}\r\nUser-Agent: GrubPorts/{VERSION}\r\n"
             f"Accept: */*\r\nConnection: close\r\n\r\n").encode()
 
 
@@ -368,13 +331,12 @@ def _unverified_ctx() -> ssl.SSLContext:
 
 
 def _decode_der(der: bytes) -> dict:
-    """Parse a certificate that failed verification (getpeercert() is empty then)."""
     path = None
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
             f.write(ssl.DER_cert_to_PEM_cert(der))
             path = f.name
-        return ssl._ssl._test_decode_cert(path)  # type: ignore[attr-defined]
+        return ssl._ssl._test_decode_cert(path)
     except Exception:
         return {}
     finally:
@@ -427,7 +389,6 @@ def _tls_info(w, verify_error, verified: bool) -> dict:
 
 
 async def tls_open(ip: str, port: int, sni: str | None, timeout: float):
-    """Open a TLS connection. With a hostname: verify the certificate first, then retry without."""
     verify_error = None
     if sni:
         try:
@@ -444,7 +405,6 @@ async def tls_open(ip: str, port: int, sni: str | None, timeout: float):
 
 
 async def legacy_tls_versions(ip: str, port: int, sni: str | None, timeout: float) -> list[str]:
-    """Does the server accept legacy TLS 1.0 / 1.1? (best effort: depends on the local OpenSSL build)"""
     found = []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -468,10 +428,6 @@ async def legacy_tls_versions(ip: str, port: int, sni: str | None, timeout: floa
     return found
 
 
-# --------------------------------------------------------------------------- #
-#  Service detection
-# --------------------------------------------------------------------------- #
-
 def clean_banner(data: bytes, limit: int = 160) -> str:
     text = data.decode("latin-1", errors="replace")
     line = text.replace("\r", "\n").split("\n", 1)[0]
@@ -479,7 +435,7 @@ def clean_banner(data: bytes, limit: int = 160) -> str:
     return line[:limit].strip(". ") if line.strip(". ") else ""
 
 
-def parse_http(data: bytes) -> dict | None:
+def parse_raw_response(data: bytes) -> dict | None:
     m = re.match(rb"HTTP/\d(?:\.\d)? (\d{3})", data)
     if not m:
         return None
@@ -489,13 +445,25 @@ def parse_http(data: bytes) -> dict | None:
         k, sep, v = line.partition(":")
         if sep:
             headers.setdefault(k.strip().lower(), v.strip())
-    text = body.decode("utf-8", errors="replace")
+    return {"status": int(m.group(1)), "headers": headers, "body": body}
+
+
+def extract_title(text: str) -> str:
     t = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    return re.sub(r"\s+", " ", html.unescape(t.group(1))).strip()[:100] if t else ""
+
+
+def parse_http(data: bytes) -> dict | None:
+    raw = parse_raw_response(data)
+    if not raw:
+        return None
+    headers = raw["headers"]
+    text = raw["body"].decode("utf-8", errors="replace")
     return {
-        "status": int(m.group(1)),
+        "status": raw["status"],
         "server": headers.get("server", ""),
         "powered_by": headers.get("x-powered-by", ""),
-        "title": re.sub(r"\s+", " ", html.unescape(t.group(1))).strip()[:100] if t else "",
+        "title": extract_title(text),
         "location": headers.get("location", ""),
         "headers": headers,
         "body_sample": text[:600],
@@ -503,7 +471,6 @@ def parse_http(data: bytes) -> dict | None:
 
 
 def classify(data: bytes, port: int) -> dict:
-    """Identify the protocol from the first bytes of a response."""
     out: dict = {"service": None, "product": "", "banner": clean_banner(data)}
     low = data.lower()
     if not data:
@@ -552,7 +519,6 @@ def classify(data: bytes, port: int) -> dict:
 
 
 async def converse(r, w, host: str, port: int, passive: float) -> bytes:
-    """Listen for a banner first, then send a suitable probe."""
     data = await read_some(r, passive)
     if data:
         return data
@@ -618,7 +584,6 @@ async def detect_service(ip: str, port: int, host: str, sni: str | None, timeout
             info["confidence"] = "banner"
             break
 
-    # Follow-ups
     if info["service"] == "redis" and info.get("redis_auth") is None:
         pong = await quick_exchange(ip, port, b"PING\r\n")
         info["redis_auth"] = "none" if pong.startswith(b"+PONG") else "required" if pong.startswith(b"-") else None
@@ -665,23 +630,12 @@ async def run_web_checks(ip: str, port: int, host: str, tls: bool, sni: str | No
     return hits
 
 
-# --------------------------------------------------------------------------- #
-#  Port scanner
-# --------------------------------------------------------------------------- #
-
 class PortScanner:
-    """Async connect scanner with adaptive timeout and speed.
-
-    * timeout = 3 x p90(RTT) + 0.15 s from measured replies (open/closed), capped by --timeout;
-    * concurrency ramps up in steps and is halved when the OS runs out of descriptors/buffers;
-    * ports that timed out under the shortened timeout are rechecked with the full timeout
-      (skipped when almost everything is filtered - a retry would be pointless).
-    """
 
     def __init__(self, ip: str, ports: list[int], max_timeout: float = 1.5, max_conc: int = 500,
                  on_open=None, on_progress=None):
         ports = list(ports)
-        random.shuffle(ports)  # spread the load across the target evenly
+        random.shuffle(ports)
         self.ip, self.all_ports = ip, ports
         self.max_timeout = max_timeout
         self.cap = max(1, min(max_conc, fd_budget()))
@@ -711,7 +665,7 @@ class PortScanner:
             except IndexError:
                 break
             state, rtt, _ = await tcp_probe(self.ip, port, fixed or self.timeout())
-            if state == "error":  # out of local resources: slow down and redo this port
+            if state == "error":
                 self.queue.append(port)
                 self.limit = max(10, self.limit // 2)
                 self.cap = max(self.limit, int(self.cap * 0.8))
@@ -747,10 +701,6 @@ class PortScanner:
         return self.states
 
 
-# --------------------------------------------------------------------------- #
-#  Analysis
-# --------------------------------------------------------------------------- #
-
 def _finding(sev, port, title, detail, fix="", ip=None) -> dict:
     return {"severity": sev, "port": port, "title": title, "detail": detail, "fix": fix, "ips": [ip] if ip else []}
 
@@ -765,14 +715,13 @@ def detect_cdn(ports: list[dict]) -> list[str]:
     return found
 
 
-def analyze(ports: list[dict], has_hostname: bool) -> list[dict]:
+def analyze(ports: list[dict], has_hostname: bool, discovery: list[dict] | None = None) -> list[dict]:
     findings: list[dict] = []
 
     for p in ports:
         ip, port = p["ip"], p["port"]
-        add = lambda *a, **k: findings.append(_finding(*a, ip=ip, **k))  # noqa: E731
+        add = lambda *a, **k: findings.append(_finding(*a, ip=ip, **k))
 
-        # 1. Dangerous services
         risk = RISKY.get(port)
         fp = p.get("fingerprint")
         escalated = False
@@ -797,7 +746,6 @@ def analyze(ports: list[dict], has_hostname: bool) -> list[dict]:
             add("info", port, "SSH is open", f"{p.get('product') or 'SSH'}. Make sure password login is disabled.",
                 "Set PasswordAuthentication no; use fail2ban or IP allow-lists.")
 
-        # 2. HTTP
         http = p.get("http")
         if http:
             h = http["headers"]
@@ -818,7 +766,6 @@ def analyze(ports: list[dict], has_hostname: bool) -> list[dict]:
             add(hit["severity"], port, f"{hit['path']} is exposed", hit["text"],
                 f"Block access to {hit['path']} in the web server.")
 
-        # 3. TLS
         t = p.get("tls")
         if t:
             dl = t.get("days_left")
@@ -841,7 +788,8 @@ def analyze(ports: list[dict], has_hostname: bool) -> list[dict]:
                 add("medium", port, "Legacy TLS protocols enabled", "Server accepts: " + ", ".join(t["legacy"]) + ".",
                     "Keep only TLS 1.2 and 1.3.")
 
-    # 4. Cross-port checks
+    findings.extend(discovery_findings(discovery or []))
+
     by_port = {}
     for p in ports:
         by_port.setdefault(p["port"], p)
@@ -858,7 +806,6 @@ def analyze(ports: list[dict], has_hostname: bool) -> list[dict]:
                                  "The ports found belong to the CDN/WAF edge, not to your server. "
                                  "Scan the real origin server separately by its IP.", ""))
 
-    # Merge identical findings from different IPs
     merged: dict[tuple, dict] = {}
     for f in findings:
         key = (f["port"], f["title"])
@@ -888,17 +835,12 @@ def firewall_profile(closed: int, filtered: int, opened: int) -> str:
     return "mixed policy: some ports are closed (RST), some silently dropped - filtering rules are in place"
 
 
-# --------------------------------------------------------------------------- #
-#  Scan comparison
-# --------------------------------------------------------------------------- #
-
 def _sig(p: dict) -> str:
     t = p.get("tls") or {}
     return "|".join([p.get("service", ""), p.get("product", ""), t.get("issuer", ""), t.get("not_after", "")])
 
 
 def diff_scans(old: dict, new: dict) -> dict:
-    """Compare by port number (robust against IP changes behind a CDN / round-robin DNS)."""
     o = {p["port"]: p for p in old.get("ports", [])}
     n = {p["port"]: p for p in new.get("ports", [])}
     changed = []
@@ -908,6 +850,7 @@ def diff_scans(old: dict, new: dict) -> dict:
     old_f = {(f["port"], f["title"]) for f in old.get("findings", [])}
     new_findings = [f for f in new.get("findings", []) if (f["port"], f["title"]) not in old_f]
     return {
+        "new_hidden": sorted(hidden_keys(new) - hidden_keys(old)),
         "opened": sorted(set(n) - set(o)),
         "closed": sorted(set(o) - set(n)),
         "changed": changed,
@@ -917,7 +860,7 @@ def diff_scans(old: dict, new: dict) -> dict:
 
 
 def diff_has_changes(d: dict) -> bool:
-    return bool(d["opened"] or d["closed"] or d["changed"] or d["new_findings"])
+    return bool(d["opened"] or d["closed"] or d["changed"] or d["new_findings"] or d["new_hidden"])
 
 
 def print_diff(d: dict, old_label: str):
@@ -931,15 +874,604 @@ def print_diff(d: dict, old_label: str):
         print(f"  {paint('- closed', '32')}    port {p}")
     for c in d["changed"]:
         print(f"  {paint('~ changed', '33')}   port {c['port']}: '{c['before']}' -> '{c['after']}'")
+    for port, path in d["new_hidden"]:
+        print(f"  {paint('+ HIDDEN PAGE', '1;31')} port {port}: {path}")
     for f in d["new_findings"]:
         print(f"  {paint('! new finding', '1;33')} {sev_tag(f['severity'])} {f['title']}")
     if d["score_before"] is not None:
         print(f"  Exposure score: {d['score_before']} -> {d['score_after']}")
 
 
-# --------------------------------------------------------------------------- #
-#  Scan orchestration
-# --------------------------------------------------------------------------- #
+PROBE_LIMIT = 32768
+CRAWL_LIMIT = 262144
+MAX_JS_FILES = 25
+EXIST_STATUSES = {200, 201, 202, 204, 206, 301, 302, 303, 307, 308, 401, 403, 405}
+VISIBLE_SOURCES = {"root", "link", "form", "sitemap"}
+STATIC_SKIP = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".css", ".woff", ".woff2", ".ttf",
+               ".eot", ".otf", ".mp3", ".mp4", ".webm", ".map")
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+             "track", "wbr"}
+DATA_ATTRS = ("data-href", "data-url", "data-link", "data-target-url")
+HIDDEN_STYLE_RE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
+COMMENT_PATH_RE = re.compile(r"(?<![\w:/<>.\-])(/[A-Za-z0-9_~%\-]+(?:[./][A-Za-z0-9_~%\-]+)*/?)")
+JS_PATH_RE = re.compile(r"[\"'`](/[A-Za-z0-9_~%\-]+(?:[./][A-Za-z0-9_~%\-]+)*/?)(?:\?[^\"'`\s]*)?[\"'`]")
+ABS_URL_RE = re.compile(r"https?://[^\s\"'`<>()\\]+")
+SITEMAP_LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.I)
+VALID_PATH_RE = re.compile(r"/[A-Za-z0-9_~%\-./+,:@=]*")
+
+WORDLIST = {
+    "admin": [
+        "/admin", "/admin/", "/administrator", "/admin.php", "/admin/login", "/login", "/login.php", "/signin",
+        "/wp-admin/", "/wp-login.php", "/user/login", "/manager/html", "/phpmyadmin/", "/pma/", "/adminer.php",
+        "/dashboard", "/console", "/panel", "/backend", "/cms", "/controlpanel", "/webadmin", "/siteadmin",
+    ],
+    "backup": [
+        "/backup", "/backup/", "/backups/", "/backup.zip", "/backup.tar.gz", "/backup.sql", "/backup.bak",
+        "/db.sql", "/dump.sql", "/database.sql", "/data.sql", "/site.zip", "/www.zip", "/web.zip", "/old",
+        "/old/", "/bak", "/index.php.bak", "/config.php.bak", "/wp-config.php.bak", "/wp-config.php.old",
+        "/.htpasswd",
+    ],
+    "vcs": ["/.git/config", "/.git/", "/.svn/entries", "/.svn/wc.db", "/.hg/hgrc", "/.gitignore"],
+    "config": [
+        "/.htaccess", "/web.config", "/WEB-INF/web.xml", "/config.json", "/config.yml", "/config.php",
+        "/composer.json", "/composer.lock", "/package.json", "/.npmrc", "/docker-compose.yml", "/Dockerfile",
+        "/.aws/credentials", "/.ssh/id_rsa", "/settings.py", "/appsettings.json",
+    ],
+    "debug": [
+        "/actuator", "/actuator/env", "/actuator/health", "/debug", "/_debug", "/trace", "/status",
+        "/server-info", "/info.php", "/test.php", "/test", "/elmah.axd", "/_profiler", "/telescope",
+        "/horizon", "/metrics", "/health", "/healthz", "/error_log", "/logs/", "/log/", "/logs/error.log",
+        "/access.log", "/debug.log",
+    ],
+    "api-docs": [
+        "/swagger", "/swagger-ui.html", "/swagger-ui/", "/swagger.json", "/openapi.json", "/api-docs",
+        "/v2/api-docs", "/api", "/api/", "/api/v1", "/graphql", "/graphiql", "/redoc", "/docs",
+    ],
+    "internal": [
+        "/private/", "/secret", "/secrets", "/internal", "/staging", "/dev", "/beta", "/tmp", "/temp",
+        "/uploads/", "/upload", "/files/", "/hidden", "/_next/static/", "/.well-known/security.txt",
+        "/readme.html", "/README.md", "/CHANGELOG.md", "/crossdomain.xml",
+    ],
+}
+
+SQL_DUMP = rb"(?i)(CREATE TABLE|INSERT INTO|DROP TABLE|mysqldump|PostgreSQL database dump)"
+PHP_SOURCE = rb"<\?php"
+ZIP_MAGIC = rb"\APK\x03\x04"
+JSON_START = rb"\A\s*[\{\[]"
+
+VALIDATORS = {
+    "/.git/config": [rb"\[core\]"],
+    "/.svn/entries": [rb"\ndir\n", rb"<wc-entries"],
+    "/.svn/wc.db": [rb"\ASQLite format 3"],
+    "/.hg/hgrc": [rb"\[paths\]", rb"\[ui\]"],
+    "/WEB-INF/web.xml": [rb"<web-app"],
+    "/web.config": [rb"<configuration"],
+    "/.htpasswd": [rb"(?m)^[^\s:]+:(\$apr1\$|\{SHA\}|\$2[aby]\$|[A-Za-z0-9./]{13})"],
+    "/.htaccess": [rb"(?mi)^\s*(RewriteEngine|RewriteRule|Deny from|Allow from|Options|Header|Require|AuthType|ErrorDocument)\b"],
+    "/composer.json": [rb'\A\s*\{[\s\S]*"(require|name)"'],
+    "/composer.lock": [rb'"packages"\s*:'],
+    "/package.json": [rb'\A\s*\{[\s\S]*"(name|dependencies|scripts)"'],
+    "/appsettings.json": [rb'\A\s*\{[\s\S]*"(Logging|ConnectionStrings|AllowedHosts)"'],
+    "/config.json": [JSON_START],
+    "/config.yml": [rb"(?m)^[A-Za-z_][\w-]*:\s"],
+    "/docker-compose.yml": [rb"(?m)^services:"],
+    "/Dockerfile": [rb"(?m)^FROM\s"],
+    "/.npmrc": [rb"(registry|_authToken|_auth)\s*="],
+    "/.aws/credentials": [rb"aws_access_key_id"],
+    "/.ssh/id_rsa": [rb"PRIVATE KEY"],
+    "/settings.py": [rb"(SECRET_KEY|INSTALLED_APPS)"],
+    "/.gitignore": [rb"(?m)^[\w./*!#-]+$"],
+    "/actuator/env": [rb"propertySources"],
+    "/actuator/health": [rb'"status"\s*:'],
+    "/swagger.json": [rb'"swagger"\s*:', rb'"openapi"\s*:'],
+    "/openapi.json": [rb'"openapi"\s*:'],
+    "/metrics": [rb"(?m)^# (HELP|TYPE) "],
+    "/server-info": [rb"Server Information", rb"Apache Server"],
+    "/elmah.axd": [rb"Error Log for"],
+    "/_profiler": [rb"Symfony Profiler"],
+    "/telescope": [rb"Laravel Telescope"],
+    "/horizon": [rb"Laravel Horizon"],
+    "/crossdomain.xml": [rb"cross-domain-policy"],
+    "/.well-known/security.txt": [rb"(?mi)^contact:"],
+    "/index.php.bak": [PHP_SOURCE],
+    "/config.php.bak": [PHP_SOURCE],
+    "/wp-config.php.bak": [rb"DB_PASSWORD"],
+    "/wp-config.php.old": [rb"DB_PASSWORD"],
+    "/backup.sql": [SQL_DUMP],
+    "/db.sql": [SQL_DUMP],
+    "/dump.sql": [SQL_DUMP],
+    "/database.sql": [SQL_DUMP],
+    "/data.sql": [SQL_DUMP],
+    "/backup.zip": [ZIP_MAGIC],
+    "/site.zip": [ZIP_MAGIC],
+    "/www.zip": [ZIP_MAGIC],
+    "/web.zip": [ZIP_MAGIC],
+    "/backup.tar.gz": [rb"\A\x1f\x8b"],
+}
+VALIDATORS = {key: [re.compile(p) for p in pats] for key, pats in VALIDATORS.items()}
+
+CATEGORY_INFO = {
+    "backup": ("high", "Backup or data dump is reachable",
+               "Remove it from the web root and rotate any secrets it contains."),
+    "vcs": ("high", "Version-control metadata is reachable",
+            "Block VCS directories in the web server and keep them out of deployments."),
+    "config": ("high", "Configuration or credentials file is reachable",
+               "Move it outside the web root and rotate any exposed secrets."),
+    "debug": ("medium", "Debug or diagnostics endpoint is reachable",
+              "Disable it in production or restrict it to internal networks."),
+    "admin": ("low", "Admin or login panel is reachable", "Restrict it by IP/VPN and enforce MFA."),
+    "api-docs": ("low", "API documentation or endpoint is reachable",
+                 "Require authentication or disable it in production."),
+    "internal": ("low", "Internal or staging area is reachable",
+                 "Remove it from the public site or put it behind authentication."),
+}
+
+
+def path_key(path: str) -> str:
+    return path.rstrip("/") or "/"
+
+
+PATH_CATEGORY = {path_key(p): cat for cat, paths in WORDLIST.items() for p in paths}
+KEYWORD_CATEGORIES = [
+    ("vcs", re.compile(r"/\.(git|svn|hg)(/|$)", re.I)),
+    ("backup", re.compile(r"backup|\.bak$|\.old$|\.sql$|\.zip$|\.tar|\.gz$|\.7z$|\.rar$|dump", re.I)),
+    ("config", re.compile(r"\.env|\.ini$|\.conf$|\.cfg$|\.pem$|\.key$|\.ya?ml$|\.htpasswd", re.I)),
+    ("debug", re.compile(r"debug|trace|phpinfo|actuator|profiler|\.log$", re.I)),
+    ("admin", re.compile(r"admin|login|dashboard|console|manager|panel", re.I)),
+    ("internal", re.compile(r"internal|private|secret|staging|\bdev\b|test|beta|hidden", re.I)),
+]
+
+
+def classify_path(path: str) -> str | None:
+    key = path_key(path)
+    cat = PATH_CATEGORY.get(key)
+    if cat:
+        return cat
+    for name, rx in KEYWORD_CATEGORIES:
+        if rx.search(key):
+            return name
+    return None
+
+
+def clean_path(raw: str) -> str | None:
+    p = raw.split("#", 1)[0].split("?", 1)[0].strip()
+    if not p.startswith("/"):
+        return None
+    p = re.sub(r"/{2,}", "/", p)
+    if len(p) > 200 or "/../" in p or not VALID_PATH_RE.fullmatch(p):
+        return None
+    if p == "/":
+        return p
+    if len(p) < 3 or not re.search(r"[A-Za-z]", p) or p.lower().endswith(STATIC_SKIP):
+        return None
+    return p
+
+
+def parse_robots(text: str) -> tuple[list[str], list[str]]:
+    paths, sitemaps = [], []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key, value = key.strip().lower(), value.strip()
+        if key in ("disallow", "allow") and value:
+            value = value.split("*")[0].split("$")[0]
+            if value and value != "/":
+                paths.append(value)
+        elif key == "sitemap" and value:
+            sitemaps.append(value)
+    return paths, sitemaps
+
+
+def fmt_size(n: int | None, exact: bool = True) -> str:
+    if n is None:
+        return "-"
+    for unit, div in (("MB", 1 << 20), ("KB", 1 << 10)):
+        if n >= div:
+            return f"{'' if exact else '>='}{n / div:.1f} {unit}"
+    return f"{'' if exact else '>='}{n} B"
+
+
+async def fetch_page(ip: str, port: int, host_header: str, tls: bool, sni: str | None, path: str,
+                     timeout: float = 4.0, limit: int = PROBE_LIMIT) -> dict | None:
+    try:
+        if tls:
+            r, w, _ = await tls_open(ip, port, sni, timeout)
+        else:
+            r, w = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
+    except Exception:
+        return None
+    buf = b""
+    try:
+        w.write(http_request(host_header, quote(path, safe="/%~._-+,=:@"), "1.0"))
+        await w.drain()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while len(buf) < limit + 8192:
+            left = deadline - loop.time()
+            if left <= 0:
+                break
+            chunk = await read_some(r, left, 16384)
+            if not chunk:
+                break
+            buf += chunk
+    except Exception:
+        pass
+    finally:
+        await close_writer(w)
+    resp = parse_raw_response(buf)
+    if not resp:
+        return None
+    resp["truncated"] = len(resp["body"]) >= limit
+    resp["body"] = resp["body"][:limit]
+    return resp
+
+
+class LinkParser(HTMLParser):
+    LINK_ATTRS = {"a": "href", "area": "href", "iframe": "src", "frame": "src", "form": "action", "script": "src"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links: list[tuple[str, str]] = []
+        self.comments: list[str] = []
+        self.scripts: list[str] = []
+        self.stack: list[tuple[str, bool]] = []
+        self.in_inline_script = False
+        self.script_buf: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        hidden = "hidden" in a or bool(HIDDEN_STYLE_RE.search(a.get("style", "")))
+        if tag not in VOID_TAGS:
+            self.stack.append((tag, hidden))
+        inside = hidden or any(h for _, h in self.stack)
+        attr = self.LINK_ATTRS.get(tag)
+        if attr and a.get(attr):
+            if tag == "script":
+                source = "script"
+            elif inside:
+                source = "hidden-element"
+            else:
+                source = "form" if tag == "form" else "link"
+            self.links.append((a[attr], source))
+        for name in DATA_ATTRS:
+            if a.get(name):
+                self.links.append((a[name], "data-attr"))
+        if tag == "meta" and a.get("http-equiv", "").lower() == "refresh":
+            m = re.search(r"url\s*=\s*['\"]?([^'\";\s]+)", a.get("content", ""), re.I)
+            if m:
+                self.links.append((m.group(1), "link"))
+        if tag == "script" and not a.get("src"):
+            self.in_inline_script = True
+            self.script_buf = []
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
+        if tag == "script" and self.in_inline_script:
+            self.scripts.append("".join(self.script_buf))
+            self.in_inline_script = False
+
+    def handle_data(self, data):
+        if self.in_inline_script:
+            self.script_buf.append(data)
+
+    def handle_comment(self, data):
+        self.comments.append(data)
+
+
+def load_wordlist(path: str) -> list[str]:
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                out.append(line if line.startswith("/") else "/" + line)
+    return out
+
+
+class SiteDiscovery:
+    def __init__(self, ip: str, port: int, host: str, tls: bool, sni: str | None, depth: int = 2,
+                 max_pages: int = 150, concurrency: int = 8, use_wordlist: bool = True, extra_paths=()):
+        self.ip, self.port, self.host, self.tls, self.sni = ip, port, host, tls, sni
+        self.scheme = "https" if tls else "http"
+        shown = f"[{host}]" if ":" in host else host
+        self.host_header = shown if port == (443 if tls else 80) else f"{shown}:{port}"
+        self.depth, self.max_pages = depth, max_pages
+        self.sem = asyncio.Semaphore(max(1, concurrency))
+        self.use_wordlist = use_wordlist
+        self.extra_paths = list(extra_paths)
+        self.entries: dict[str, dict] = {}
+        self.baseline: list[dict] = []
+        self.requests = 0
+        self.fetched = 0
+        self.js_seen: set[str] = set()
+
+    async def _get(self, path: str, limit: int):
+        async with self.sem:
+            self.requests += 1
+            return await fetch_page(self.ip, self.port, self.host_header, self.tls, self.sni, path, limit=limit)
+
+    def _resolve(self, raw: str, base: str = "/") -> str | None:
+        raw = raw.strip()
+        if raw.startswith("/") and not raw.startswith("//"):
+            return clean_path(raw)
+        shown = f"[{self.host}]" if ":" in self.host else self.host
+        try:
+            full = urljoin(f"{self.scheme}://{shown}:{self.port}{base}", raw)
+            u = urlparse(full)
+            uport = u.port or (443 if u.scheme == "https" else 80)
+        except ValueError:
+            return None
+        if u.scheme not in ("http", "https") or (u.hostname or "").lower() != self.host.lower() or uport != self.port:
+            return None
+        return clean_path(u.path or "/")
+
+    def _note(self, raw: str, source: str, base: str = "/") -> dict | None:
+        target = self._resolve(raw, base)
+        if target is None:
+            return None
+        key = path_key(target)
+        entry = self.entries.get(key)
+        if entry is None:
+            entry = {"path": target, "sources": set(), "fetched": False, "resource": False, "status": None,
+                     "size": None, "size_exact": True, "title": "", "location": "", "ctype": "",
+                     "soft404": False}
+            self.entries[key] = entry
+        entry["sources"].add(source)
+        return entry
+
+    @staticmethod
+    def _sig(resp: dict, path: str) -> dict:
+        token = path.strip("/")
+        body = resp["body"].replace(token.encode(), b"") if token else resp["body"]
+        loc = resp["headers"].get("location", "")
+        if token:
+            loc = loc.replace(token, "")
+        return {"status": resp["status"], "location": loc.rstrip("/"), "length": len(body),
+                "truncated": resp["truncated"], "digest": hashlib.blake2b(body, digest_size=8).hexdigest()}
+
+    def _soft404(self, resp: dict, path: str) -> bool:
+        sig = self._sig(resp, path)
+        for base in self.baseline:
+            if sig["status"] != base["status"]:
+                continue
+            if 300 <= sig["status"] < 400:
+                if sig["location"] == base["location"]:
+                    return True
+                continue
+            if sig["status"] in (401, 403) or sig["digest"] == base["digest"]:
+                return True
+            if not (sig["truncated"] or base["truncated"]) \
+                    and abs(sig["length"] - base["length"]) <= max(30, int(0.03 * base["length"])):
+                return True
+        return False
+
+    def _record(self, entry: dict, resp: dict):
+        headers = resp["headers"]
+        entry["status"] = resp["status"]
+        entry["ctype"] = headers.get("content-type", "").lower()
+        entry["location"] = headers.get("location", "")
+        length = headers.get("content-length", "")
+        entry["size"] = int(length) if length.isdigit() else len(resp["body"])
+        entry["size_exact"] = length.isdigit() or not resp["truncated"]
+        if "html" in entry["ctype"]:
+            entry["title"] = extract_title(resp["body"].decode("utf-8", errors="replace"))
+        entry["soft404"] = self._soft404(resp, entry["path"])
+
+    async def _baseline(self):
+        for template in ("/{}", "/{}.php", "/{}/"):
+            path = template.format(f"{random.getrandbits(48):012x}")
+            resp = await self._get(path, PROBE_LIMIT)
+            if resp:
+                self.baseline.append(self._sig(resp, path))
+
+    async def _seed(self):
+        sitemaps: list[str] = []
+        resp = await self._get("/robots.txt", PROBE_LIMIT)
+        if resp and resp["status"] == 200 and b"<html" not in resp["body"][:1024].lower():
+            paths, declared = parse_robots(resp["body"].decode("utf-8", errors="replace"))
+            for p in paths:
+                self._note(p, "robots")
+            sitemaps = [self._resolve(u) for u in declared]
+        queue = [s for s in sitemaps if s] or ["/sitemap.xml"]
+        seen = set()
+        while queue and len(seen) < 5:
+            path = queue.pop(0)
+            if path in seen:
+                continue
+            seen.add(path)
+            resp = await self._get(path, CRAWL_LIMIT)
+            if not resp or resp["status"] != 200:
+                continue
+            text = resp["body"].decode("utf-8", errors="replace")
+            if "<loc" not in text.lower():
+                continue
+            for loc in SITEMAP_LOC_RE.findall(text):
+                target = self._resolve(loc)
+                if target and target.lower().endswith(".xml"):
+                    queue.append(target)
+                elif target:
+                    self._note(loc, "sitemap")
+
+    def _scan_js_text(self, text: str, base: str, hidden_page: bool):
+        source = "hidden-chain" if hidden_page else "js"
+        for m in JS_PATH_RE.finditer(text):
+            self._note(m.group(1), source, base)
+        for m in ABS_URL_RE.finditer(text):
+            self._note(m.group(0).rstrip(".,;"), source, base)
+
+    async def _scan_js(self, entry: dict, hidden_page: bool):
+        resp = await self._get(entry["path"], CRAWL_LIMIT)
+        entry["fetched"] = True
+        if resp and resp["status"] == 200:
+            self._scan_js_text(resp["body"].decode("utf-8", errors="replace"), entry["path"], hidden_page)
+
+    async def _parse_html(self, entry: dict, text: str):
+        parser = LinkParser()
+        try:
+            parser.feed(text)
+            parser.close()
+        except Exception:
+            pass
+        hidden_page = not (entry["sources"] & VISIBLE_SOURCES)
+        base = entry["path"]
+        scripts = []
+        for raw, source in parser.links:
+            if source == "script":
+                e = self._note(raw, "script", base)
+                if e is not None:
+                    e["resource"] = True
+                    if not e["fetched"] and e["path"] not in self.js_seen and len(self.js_seen) < MAX_JS_FILES:
+                        self.js_seen.add(e["path"])
+                        scripts.append(e)
+            else:
+                self._note(raw, "hidden-chain" if hidden_page else source, base)
+        for comment in parser.comments:
+            source = "hidden-chain" if hidden_page else "comment"
+            for m in COMMENT_PATH_RE.finditer(comment):
+                self._note(m.group(1), source, base)
+            for m in ABS_URL_RE.finditer(comment):
+                self._note(m.group(0).rstrip(".,;"), source, base)
+        for script in parser.scripts:
+            self._scan_js_text(script, base, hidden_page)
+        if scripts:
+            await asyncio.gather(*(self._scan_js(e, hidden_page) for e in scripts))
+
+    async def _visit(self, entry: dict, level: int):
+        resp = await self._get(entry["path"], CRAWL_LIMIT)
+        entry["fetched"] = True
+        self.fetched += 1
+        if not resp:
+            return
+        self._record(entry, resp)
+        if level >= self.depth or resp["status"] != 200:
+            return
+        body = resp["body"]
+        if "html" in entry["ctype"] or (not entry["ctype"] and b"<html" in body[:2048].lower()):
+            await self._parse_html(entry, body.decode("utf-8", errors="replace"))
+
+    async def _probe(self, path: str):
+        resp = await self._get(path, PROBE_LIMIT)
+        if not resp:
+            return
+        validator_key = path_key(path)
+        final = path
+        if resp["status"] in (301, 302, 307, 308):
+            target = self._resolve(resp["headers"].get("location", ""), path)
+            if target and target != path and path_key(target) == path_key(path):
+                follow = await self._get(target, PROBE_LIMIT)
+                if follow:
+                    resp, final = follow, target
+        if resp["status"] not in EXIST_STATUSES:
+            return
+        patterns = VALIDATORS.get(validator_key)
+        if patterns and resp["status"] == 200 and not any(p.search(resp["body"]) for p in patterns):
+            return
+        entry = self._note(final, "wordlist")
+        if entry is not None:
+            self._record(entry, resp)
+            entry["fetched"] = True
+
+    def _pages(self) -> list[dict]:
+        out = []
+        for key, e in self.entries.items():
+            if e["resource"] or key == "/" or e["status"] not in EXIST_STATUSES:
+                continue
+            hidden = not (e["sources"] & VISIBLE_SOURCES)
+            if hidden and e["soft404"]:
+                continue
+            category = classify_path(e["path"])
+            severity = CATEGORY_INFO[category][0] if category and hidden and e["status"] == 200 else None
+            out.append({
+                "path": e["path"], "url": f"{self.scheme}://{self.host_header}{e['path']}", "status": e["status"],
+                "size": e["size"], "size_exact": e["size_exact"], "title": e["title"],
+                "location": e["location"] if 300 <= e["status"] < 400 else "",
+                "sources": sorted(e["sources"]), "hidden": hidden, "category": category, "severity": severity,
+            })
+        out.sort(key=lambda p: (not p["hidden"], -SEV_ORDER.get(p["severity"] or "info", 0), p["path"]))
+        return out
+
+    async def run(self) -> dict:
+        await self._baseline()
+        self._note("/", "root")
+        await self._seed()
+        for level in range(self.depth + 1):
+            frontier = [e for e in self.entries.values() if not e["fetched"] and not e["resource"]]
+            frontier.sort(key=lambda e: not (e["sources"] & VISIBLE_SOURCES))
+            batch = frontier[:max(0, self.max_pages - self.fetched)]
+            if not batch:
+                break
+            await asyncio.gather(*(self._visit(e, level) for e in batch))
+        probed = 0
+        if self.use_wordlist:
+            seen = set(self.entries)
+            paths = [p for cat in WORDLIST.values() for p in cat] + self.extra_paths
+            todo = []
+            for p in paths:
+                if path_key(p) not in seen:
+                    seen.add(path_key(p))
+                    todo.append(p)
+            probed = len(todo)
+            await asyncio.gather(*(self._probe(p) for p in todo))
+        return {"ip": self.ip, "port": self.port, "scheme": self.scheme, "crawled": self.fetched,
+                "probed": probed, "requests": self.requests, "pages": self._pages()}
+
+
+async def discover_all(ports: list[dict], args, host: str, sni: str | None, live: bool) -> list[dict]:
+    extra = load_wordlist(args.wordlist) if args.wordlist else []
+    results, seen = [], set()
+    for p in ports:
+        if not p.get("http") or p["port"] in seen:
+            continue
+        seen.add(p["port"])
+        if live:
+            print(f"  Discovering hidden pages on {host}:{p['port']} ...", flush=True)
+        site = SiteDiscovery(p["ip"], p["port"], host, p["service"] == "https", sni, args.discover_depth,
+                             args.discover_max_pages, args.discover_concurrency, not args.no_wordlist, extra)
+        results.append(await site.run())
+    return results
+
+
+def discovery_findings(discovery: list[dict]) -> list[dict]:
+    out = []
+    for site in discovery:
+        for p in site["pages"]:
+            if not p["hidden"] or not p["severity"]:
+                continue
+            _, desc, fix = CATEGORY_INFO[p["category"]]
+            out.append(_finding(p["severity"], site["port"], f"Hidden path exposed: {p['path']}",
+                                f"{desc}. HTTP {p['status']}, found via {', '.join(p['sources'])}.", fix,
+                                ip=site["ip"]))
+    return out
+
+
+def hidden_keys(scan: dict) -> set[tuple[int, str]]:
+    return {(site["port"], p["path"]) for site in scan.get("discovery", []) for p in site["pages"] if p["hidden"]}
+
+
+STATUS_COLOR = {2: "32", 3: "36", 4: "33"}
+
+
+def print_discovery(discovery: list[dict]):
+    print(paint("\n  Hidden pages", "1"))
+    for site in discovery:
+        hidden = [p for p in site["pages"] if p["hidden"]]
+        linked = len(site["pages"]) - len(hidden)
+        print(f"    {site['ip']}:{site['port']} ({site['scheme']}): {site['crawled']} pages crawled, "
+              f"{site['probed']} paths probed, {paint(len(hidden), '1;32')} hidden found, {linked} linked")
+        for p in hidden:
+            status = paint(p["status"], STATUS_COLOR.get(p["status"] // 100, "0"))
+            detail = f"-> {p['location']}" if p["location"] else (f"\"{p['title'][:28]}\"" if p["title"] else "")
+            tag = f" {sev_tag(p['severity'])}" if p["severity"] else ""
+            print(f"      {status}  {p['path']:<30} {fmt_size(p['size'], p['size_exact']):>9}  {detail:<32}"
+                  f"[{', '.join(p['sources'])}]{tag}")
+        if not hidden:
+            print("      No hidden pages found.")
+
 
 def describe_port(p: dict) -> str:
     bits = []
@@ -1034,20 +1566,17 @@ async def scan_target(args, live: bool = False) -> dict:
     for ip in ips:
         ip_results.append(await scan_ip(ip, ports, args, host, sni, live))
     all_ports = [p for r in ip_results for p in r["ports"]]
-    findings = analyze(all_ports, sni is not None)
+    discovery = await discover_all(all_ports, args, host, sni, live) if args.discover else []
+    findings = analyze(all_ports, sni is not None, discovery)
     score, grade = score_and_grade(findings)
     return {
         "tool": "GrubPorts", "version": VERSION, "target": args.target, "host": host,
         "started": started, "duration_s": round(time.perf_counter() - t0, 2),
         "hosts": [{k: v for k, v in r.items() if k != "ports"} for r in ip_results],
-        "ports": all_ports, "cdn": detect_cdn(all_ports),
+        "ports": all_ports, "discovery": discovery, "cdn": detect_cdn(all_ports),
         "findings": findings, "score": score, "grade": grade,
     }
 
-
-# --------------------------------------------------------------------------- #
-#  Reports
-# --------------------------------------------------------------------------- #
 
 GRADE_COLOR = {"A": "1;32", "B": "32", "C": "33", "D": "1;33", "F": "1;31"}
 
@@ -1066,6 +1595,8 @@ def print_report(scan: dict):
         print(paint("\n  Open ports", "1"))
         for p in scan["ports"]:
             print(f"    {p['ip']:<15} {p['port']:>5}/tcp  {p['service']:<14} {describe_port(p)}")
+    if scan.get("discovery"):
+        print_discovery(scan["discovery"])
     print(paint("\n  Findings", "1"))
     if not scan["findings"]:
         print("    No issues found.")
@@ -1094,6 +1625,19 @@ def render_html(scan: dict) -> str:
         f"<li><b>{e(h['ip'])}</b> {e(h.get('rdns', ''))} - {h['stats']['open']} open, {h['stats']['closed']} closed, "
         f"{h['stats']['filtered']} filtered<br><small>{e(h['firewall'])}</small></li>" for h in scan["hosts"])
     cdn = f"<p class='cdn'>CDN/WAF: {e(', '.join(scan['cdn']))}</p>" if scan["cdn"] else ""
+    hidden_html = ""
+    for site in scan.get("discovery", []):
+        pages = [p for p in site["pages"] if p["hidden"]]
+        drows = "".join(
+            f"<tr><td>{p['status']}</td><td><b>{e(p['path'])}</b></td><td>{e(fmt_size(p['size'], p['size_exact']))}</td>"
+            f"<td>{e(p['title'] or p['location'])}</td><td>{e(', '.join(p['sources']))}</td>"
+            f"<td>{SEV_LABEL[p['severity']] if p['severity'] else ''}</td></tr>" for p in pages
+        ) or "<tr><td colspan=6>No hidden pages found</td></tr>"
+        hidden_html += (f"<h2>Hidden pages - {e(site['ip'])}:{site['port']}</h2>"
+                        f"<p class='mut'>{site['crawled']} pages crawled, {site['probed']} paths probed, "
+                        f"{len(site['pages']) - len(pages)} linked pages</p>"
+                        "<table><tr><th>Status</th><th>Path</th><th>Size</th><th>Title / redirect</th>"
+                        f"<th>Found via</th><th>Risk</th></tr>{drows}</table>")
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>GrubPorts - {e(scan['host'])}</title>
 <style>
@@ -1113,13 +1657,10 @@ td,th{{border-bottom:1px solid var(--bd);padding:6px 8px;text-align:left;vertica
 <p><span class="grade">{scan['grade']}</span> &nbsp; exposure score {scan['score']}/100</p>{cdn}
 <ul>{hosts}</ul>
 <h2>Open ports</h2><table><tr><th>IP</th><th>Port</th><th>Service</th><th>Details</th></tr>{rows}</table>
+{hidden_html}
 <h2>Findings</h2>{finds}
 </body></html>"""
 
-
-# --------------------------------------------------------------------------- #
-#  CLI
-# --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="grubports", description="GrubPorts - a website port scanner with exposure analysis.",
@@ -1133,6 +1674,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-ips", type=int, default=4, help="how many of the target's IPs to scan (default 4)")
     ap.add_argument("--no-detect", action="store_true", help="only open/closed, skip service detection")
     ap.add_argument("--web-checks", action="store_true", help="check common leaks (/.git, /.env, ...) on web ports")
+    ap.add_argument("--discover", action="store_true",
+                    help="find hidden pages: crawl links, robots.txt, sitemaps, comments, hidden elements and JS, "
+                         "then probe common paths")
+    ap.add_argument("--discover-depth", type=int, default=2, help="crawl depth in clicks from the home page (default 2)")
+    ap.add_argument("--discover-max-pages", type=int, default=150, help="max pages to fetch per web port (default 150)")
+    ap.add_argument("--discover-concurrency", type=int, default=8, help="parallel HTTP requests per web port (default 8)")
+    ap.add_argument("--wordlist", metavar="FILE", help="extra paths to probe during --discover, one per line")
+    ap.add_argument("--no-wordlist", action="store_true", help="with --discover: only follow links, do not probe common paths")
     ap.add_argument("--no-rdns", action="store_true", help="skip reverse DNS")
     ap.add_argument("--json", metavar="FILE", help="save the result as JSON")
     ap.add_argument("--html", metavar="FILE", help="save an HTML report")
@@ -1192,6 +1741,8 @@ def main(argv=None) -> int:
     try:
         args.port_list = parse_ports(args.ports) if args.ports else PRESETS[args.preset]
         normalize_target(args.target)
+        if args.discover and args.no_detect:
+            raise ValueError("--discover needs service detection; remove --no-detect")
     except ValueError as e:
         eprint(f"Error: {e}")
         return 1
